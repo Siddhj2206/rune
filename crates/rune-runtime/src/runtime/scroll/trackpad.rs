@@ -670,13 +670,13 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 let origin = if horizontal {
                     st.x.motion = XMotion::Rest;
-                    inv_rubber_band(st.x.offset, st.x.max)
+                    scroll_touch::StretchCurve::Trackpad.inv_stretch(st.x.offset, st.x.max)
                 } else {
                     st.fold_slack();
                     st.halt();
-                    inv_rubber_band(st.offset, st.max)
+                    scroll_touch::StretchCurve::Trackpad.inv_stretch(st.offset, st.max)
                 };
-                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Held { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
+                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Held { id, origin, horizontal, curve: scroll_touch::StretchCurve::Trackpad });
             } else {
                 *self.pointer.touch_scroll_mut() = None;
             }
@@ -698,7 +698,7 @@ impl RuntimeCore {
                 && !self.reduced_motion
                 && !self.settled
             {
-                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal, touch_origin: false, curve: scroll_touch::StretchCurve::Touch });
+                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal, touch_origin: false, curve: scroll_touch::StretchCurve::Trackpad });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     if horizontal {
@@ -734,13 +734,13 @@ impl RuntimeCore {
         };
         let origin = if horizontal {
             st.x.motion = XMotion::Rest;
-            inv_rubber_band(st.x.offset, st.x.max)
+            scroll_touch::StretchCurve::Trackpad.inv_stretch(st.x.offset, st.x.max)
         } else {
             st.fold_slack();
             st.mode = st.mode.to_rest();
-            inv_rubber_band(st.offset, st.max)
+            scroll_touch::StretchCurve::Trackpad.inv_stretch(st.offset, st.max)
         };
-        *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Dragging { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
+        *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Dragging { id, origin, horizontal, curve: scroll_touch::StretchCurve::Trackpad });
     }
 
     fn trackpad_end_pan(&mut self, id: NodeId, horizontal: bool, velocity: f32) {

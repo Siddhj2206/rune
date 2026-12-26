@@ -27,14 +27,38 @@ enum FlingCurve {
     StopOnly,
 }
 
-/// Braking law for one axis of an elastic `Tx::fling` / `Tx::fling_with` coast.
+/// Braking law for one axis of an elastic `Tx::fling` / `Tx::fling_with` or touch/trackpad coast.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub enum CoastBrake {
     Touch,
+    Trackpad,
     Linear { decel: f32, shared_t_stop: Option<f64> },
 }
 
 impl CoastBrake {
+    #[inline]
+    fn exp_decay(self) -> f32 {
+        match self {
+            Self::Trackpad => scroll_touch::TRACKPAD_SCROLL_DECAY,
+            Self::Touch | Self::Linear { .. } => SCROLL_DECAY,
+        }
+    }
+
+    #[inline]
+    fn rebound_omega(self) -> f64 {
+        match self {
+            Self::Trackpad => scroll_touch::TRACKPAD_REBOUND_OMEGA,
+            Self::Touch | Self::Linear { .. } => scroll_touch::TOUCH_REBOUND_OMEGA,
+        }
+    }
+
+    #[inline]
+    fn wall_impact_scale(self) -> f32 {
+        match self {
+            Self::Trackpad => scroll_touch::TRACKPAD_WALL_IMPACT_SCALE,
+            Self::Touch | Self::Linear { .. } => 1.0,
+        }
+    }
     #[inline]
     #[doc(hidden)] pub fn from_decel(decel: f32, shared_t_stop: Option<f64>) -> Self {
         if decel.is_finite() && decel > 0.0 {
@@ -123,9 +147,10 @@ fn step_coast_unbounded(pos: f64, v: f32, dt64: f64, brake: CoastBrake) -> (f64,
                 (pos + delta, nv)
             }
         }
-        CoastBrake::Touch => {
-            let decay = (-SCROLL_DECAY * dt64 as f32).exp();
-            let next = pos + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+        CoastBrake::Touch | CoastBrake::Trackpad => {
+            let decay_rate = brake.exp_decay();
+            let decay = (-decay_rate * dt64 as f32).exp();
+            let next = pos + f64::from(v * (1.0 - decay) / decay_rate);
             (next, v * decay)
         }
     }
@@ -139,8 +164,8 @@ fn wall_impact(pos: f64, target: f64, v: f32, dt64: f64, brake: CoastBrake) -> (
         return (0.0, v);
     }
     match brake {
-        CoastBrake::Touch => {
-            let decay_rate = f64::from(SCROLL_DECAY);
+        CoastBrake::Touch | CoastBrake::Trackpad => {
+            let decay_rate = f64::from(brake.exp_decay());
             let ratio = (1.0 - (decay_rate * dist) / v64).clamp(1e-12, 1.0);
             let t_hit = (-ratio.ln() / decay_rate).clamp(0.0, dt64);
             (t_hit, (v64 * ratio) as f32)
@@ -246,9 +271,9 @@ fn wall_impact(pos: f64, target: f64, v: f32, dt64: f64, brake: CoastBrake) -> (
             let edge = pos.clamp(0.0, max);
             if pos != edge {
                 let prev_disp = pos - edge;
-                let omega = scroll_touch::TOUCH_REBOUND_OMEGA;
+                let omega = active_brake.rebound_omega();
                 let b = f64::from(v) + omega * prev_disp;
-                let (next_pos, next_v) = scroll_touch::rebound(pos, v, edge, rem as f32);
+                let (next_pos, next_v) = scroll_touch::rebound_with(pos, v, edge, rem as f32, omega);
                 let next_disp = next_pos - edge;
                 saw_edge_return = true;
                 if max > 0.0 && prev_disp * next_disp <= 0.0 && prev_disp * b < 0.0 {
@@ -294,7 +319,8 @@ fn wall_impact(pos: f64, target: f64, v: f32, dt64: f64, brake: CoastBrake) -> (
                         }
                         let post_dt = (rem - t_hit).max(0.0) as f32;
                         if post_dt > 0.0 {
-                            (pos, v) = scroll_touch::rebound(target, v_hit, target, post_dt);
+                            let v_rebound = v_hit * active_brake.wall_impact_scale();
+                            (pos, v) = scroll_touch::rebound_with(target, v_rebound, target, post_dt, active_brake.rebound_omega());
                             if (pos - target).abs() < 0.1 && v.abs() < 1.0 {
                                 pos = target;
                                 v = 0.0;

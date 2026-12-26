@@ -5,14 +5,26 @@ use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
-/// Rubber-band resistance coefficient and asymptote dimension shared by touch pans,
-/// trackpad pans and anchor-shift alignment.
+/// Rubber-band resistance coefficient and asymptote dimension for touchscreen pans and
+/// anchor-shift alignment (iOS `UIScrollView` parity).
 #[doc(hidden)] pub const RUBBER_COEFF: f64 = 0.55;
 #[doc(hidden)] pub const RUBBER_DIM: f64 = 300.0;
+/// Rubber-band resistance coefficient and asymptote dimension for synthesized desktop trackpad
+/// pans (Linux/BSD): tighter resistance and a 72 pt ceiling suited to desktop viewports.
+#[doc(hidden)] pub const TRACKPAD_RUBBER_COEFF: f64 = 0.35;
+#[doc(hidden)] pub const TRACKPAD_RUBBER_DIM: f64 = 72.0;
+/// Wall-impact velocity attenuation factor for synthesized desktop trackpad coasting into an edge.
+#[doc(hidden)] pub const TRACKPAD_WALL_IMPACT_SCALE: f32 = 0.30;
+/// Exponential decay rate (1/s) for synthesized desktop trackpad momentum coasting.
+#[doc(hidden)] pub const TRACKPAD_SCROLL_DECAY: f32 = 5.0;
+/// In-bounds coast stop threshold (logical pt/s) for synthesized desktop trackpad momentum.
+#[doc(hidden)] pub const TRACKPAD_END_COAST_VEL: f32 = 12.0;
 /// Elastic stretch divisor for macOS host-momentum trackpad overscroll (`over / 20.0`).
 #[doc(hidden)] pub const HOST_TRACKPAD_STRETCH_DIV: f64 = 20.0;
-/// Critically damped rebound angular frequency (rad/s) for touch and synthesized trackpad pans.
+/// Critically damped rebound angular frequency (rad/s) for touchscreen pans.
 #[doc(hidden)] pub const TOUCH_REBOUND_OMEGA: f64 = 14.0;
+/// Critically damped rebound angular frequency (rad/s) for synthesized desktop trackpad pans.
+#[doc(hidden)] pub const TRACKPAD_REBOUND_OMEGA: f64 = 15.0;
 /// Critically damped rebound angular frequency (rad/s) for macOS host-momentum trackpad bounces.
 #[doc(hidden)] pub const HOST_REBOUND_OMEGA: f64 = 12.5;
 /// Minimum coast velocity (logical pt/s) at which a touch-down catches a scrolling viewport
@@ -22,8 +34,7 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 /// Minimum distance past `[0.0, max]` (logical pt) that counts as actively overscrolled or
 /// rebounding when catching a viewport on touch-down.
 const CATCH_OVERSCROLL_EPS: f64 = 0.5;
-/// Default in-bounds momentum coast stop threshold (logical pt/s) for programmatic flings and
-/// synthesized trackpad momentum.
+/// Default in-bounds momentum coast stop threshold (logical pt/s) for programmatic flings.
 #[doc(hidden)] pub const DEFAULT_END_COAST_VEL: f32 = 1.0;
 /// Minimum in-bounds coast velocity (logical pt/s) below which touchscreen momentum scrolling
 /// stops, matching iOS `UIScrollView`'s ~10 pt/s cutoff and eliminating sub-pixel tail creep.
@@ -31,7 +42,8 @@ const CATCH_OVERSCROLL_EPS: f64 = 0.5;
 #[doc(hidden)] pub const TOUCH_END_COAST_VEL: f32 = 10.0;
 
 /// Returns the in-bounds coast stop threshold (logical pt/s) for a coast initiated by touchscreen
-/// (`true`) or phased trackpad (`false`).
+/// (`true`) or programmatic / non-trackpad fling (`false`). Synthesized desktop trackpads use
+/// [`StretchCurve::stop_vel`] (`TRACKPAD_END_COAST_VEL = 12.0 pt/s`).
 #[inline]
 #[doc(hidden)] pub const fn coast_stop_vel(touch_origin: bool) -> f32 {
     if touch_origin { TOUCH_END_COAST_VEL } else { DEFAULT_END_COAST_VEL }
@@ -79,8 +91,8 @@ fn sanitize_axis(st: &mut ScrollState, horizontal: bool) -> (f64, f64) {
 }
 
 #[inline]
-fn non_finite_stretched(value: f64, hi: f64) -> f64 {
-    if value.is_nan() { 0.0 } else if value.is_sign_positive() { hi + RUBBER_DIM } else { -RUBBER_DIM }
+fn non_finite_stretched(value: f64, hi: f64, dim: f64) -> f64 {
+    if value.is_nan() { 0.0 } else if value.is_sign_positive() { hi + dim } else { -dim }
 }
 
 #[inline]
@@ -88,21 +100,19 @@ fn non_finite_unbanded(value: f64, hi: f64) -> f64 {
     if value.is_nan() || value.is_sign_negative() { 0.0 } else { hi }
 }
 
-/// Applies the elastic rubber-band curve to raw target offset `to` against `[0.0, max]`.
-#[doc(hidden)] pub fn rubber_band(to: f64, max: f64) -> f64 {
+#[inline]
+fn rubber_band_with(to: f64, max: f64, coeff: f64, dim: f64) -> f64 {
     let hi = clamp_max(max);
     if !to.is_finite() {
-        return non_finite_stretched(to, hi);
+        return non_finite_stretched(to, hi, dim);
     }
     let edge = to.clamp(0.0, hi);
     let over = to - edge;
-    edge + over * RUBBER_COEFF / (1.0 + over.abs() * RUBBER_COEFF / RUBBER_DIM)
+    edge + over * coeff / (1.0 + over.abs() * coeff / dim)
 }
 
-/// Inverse of [`rubber_band`], recovering the unbanded target offset from a visual offset
-/// against `[0.0, max]` so catching an overscrolled viewport or shifting a virtual-list anchor
-/// stays aligned with zero jump.
-#[doc(hidden)] pub fn inv_rubber_band(offset: f64, max: f64) -> f64 {
+#[inline]
+fn inv_rubber_band_with(offset: f64, max: f64, coeff: f64, dim: f64) -> f64 {
     let hi = clamp_max(max);
     if !offset.is_finite() {
         return non_finite_unbanded(offset, hi);
@@ -112,17 +122,31 @@ fn non_finite_unbanded(value: f64, hi: f64) -> f64 {
     if pulled == 0.0 {
         return offset;
     }
-    let abs_p = pulled.abs().min(RUBBER_DIM * 0.99);
-    let over = abs_p / (RUBBER_COEFF * (1.0 - abs_p / RUBBER_DIM));
+    let abs_p = pulled.abs().min(dim * 0.99);
+    let over = abs_p / (coeff * (1.0 - abs_p / dim));
     edge + pulled.signum() * over
+}
+
+/// Applies the elastic rubber-band curve to raw target offset `to` against `[0.0, max]`.
+#[doc(hidden)] pub fn rubber_band(to: f64, max: f64) -> f64 {
+    rubber_band_with(to, max, RUBBER_COEFF, RUBBER_DIM)
+}
+
+/// Inverse of [`rubber_band`], recovering the unbanded target offset from a visual offset
+/// against `[0.0, max]` so catching an overscrolled viewport or shifting a virtual-list anchor
+/// stays aligned with zero jump.
+#[doc(hidden)] pub fn inv_rubber_band(offset: f64, max: f64) -> f64 {
+    inv_rubber_band_with(offset, max, RUBBER_COEFF, RUBBER_DIM)
 }
 
 /// Elastic overscroll stretch curve and edge-return spring parameters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum StretchCurve {
-    /// Touch and Linux/BSD synthesized trackpad rubber-band (`RUBBER_COEFF` / `RUBBER_DIM`).
+    /// Touchscreen rubber-band (`RUBBER_COEFF` / `RUBBER_DIM`).
     #[default]
     Touch,
+    /// Synthesized desktop trackpad rubber-band (Linux/BSD: `TRACKPAD_RUBBER_COEFF` / `TRACKPAD_RUBBER_DIM`).
+    Trackpad,
     /// Host-momentum desktop trackpad (macOS AppKit) elastic stretch (`over / 20.0`).
     HostTrackpad,
 }
@@ -133,10 +157,11 @@ impl StretchCurve {
     #[doc(hidden)] pub fn stretch(self, to: f64, max: f64) -> f64 {
         match self {
             Self::Touch => rubber_band(to, max),
+            Self::Trackpad => rubber_band_with(to, max, TRACKPAD_RUBBER_COEFF, TRACKPAD_RUBBER_DIM),
             Self::HostTrackpad => {
                 let hi = clamp_max(max);
                 if !to.is_finite() {
-                    return non_finite_stretched(to, hi);
+                    return non_finite_stretched(to, hi, RUBBER_DIM);
                 }
                 let edge = to.clamp(0.0, hi);
                 edge + (to - edge) / HOST_TRACKPAD_STRETCH_DIV
@@ -149,6 +174,7 @@ impl StretchCurve {
     #[doc(hidden)] pub fn inv_stretch(self, offset: f64, max: f64) -> f64 {
         match self {
             Self::Touch => inv_rubber_band(offset, max),
+            Self::Trackpad => inv_rubber_band_with(offset, max, TRACKPAD_RUBBER_COEFF, TRACKPAD_RUBBER_DIM),
             Self::HostTrackpad => {
                 let hi = clamp_max(max);
                 if !offset.is_finite() {
@@ -166,7 +192,26 @@ impl StretchCurve {
     #[doc(hidden)] pub const fn rebound_omega(self) -> f64 {
         match self {
             Self::Touch => TOUCH_REBOUND_OMEGA,
+            Self::Trackpad => TRACKPAD_REBOUND_OMEGA,
             Self::HostTrackpad => HOST_REBOUND_OMEGA,
+        }
+    }
+
+    /// Exponential coast decay rate (1/s) for in-bounds momentum.
+    #[inline]
+    #[doc(hidden)] pub const fn coast_decay(self) -> f32 {
+        match self {
+            Self::Trackpad => TRACKPAD_SCROLL_DECAY,
+            Self::Touch | Self::HostTrackpad => SCROLL_DECAY,
+        }
+    }
+
+    /// In-bounds coast stop threshold (logical pt/s).
+    #[inline]
+    #[doc(hidden)] pub const fn stop_vel(self, touch_origin: bool) -> f32 {
+        match self {
+            Self::Trackpad => TRACKPAD_END_COAST_VEL,
+            Self::Touch | Self::HostTrackpad => coast_stop_vel(touch_origin),
         }
     }
 }
@@ -193,7 +238,8 @@ impl StretchCurve {
     Dragging { id: NodeId, origin: f64, horizontal: bool, curve: StretchCurve },
     /// The finger let go; the viewport settles on its own momentum or edge return.
     /// `touch_origin` is `true` for touchscreen lifts (`TOUCH_END_COAST_VEL = 10.0 pt/s`) and
-    /// `false` for phased trackpad coasts/rebounds (`DEFAULT_END_COAST_VEL = 1.0 pt/s`).
+    /// `false` for phased trackpad coasts/rebounds (`TRACKPAD_END_COAST_VEL = 12.0 pt/s` for
+    /// `StretchCurve::Trackpad`, or `DEFAULT_END_COAST_VEL = 1.0 pt/s` otherwise).
     Coasting { id: NodeId, horizontal: bool, touch_origin: bool, curve: StretchCurve },
 }
 
@@ -626,7 +672,20 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
+                    let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
+                    let offset_vel = if curve == StretchCurve::Trackpad
+                        && ((off < 0.0 && offset_vel < 0.0) || (off > max && offset_vel > 0.0))
+                    {
+                        offset_vel * TRACKPAD_WALL_IMPACT_SCALE
+                    } else {
+                        offset_vel
+                    };
+                    let snap_dist = super::snap::fling_distance_with_decay(
+                        offset_vel,
+                        curve.stop_vel(touch_origin),
+                        curve.coast_decay(),
+                    );
+                    if self.start_snap_fling_projected(id, horizontal, offset_vel, snap_dist, false) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -715,6 +774,10 @@ impl RuntimeCore {
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
                         if curve != StretchCurve::HostTrackpad {
+                            let brake = match curve {
+                                StretchCurve::Trackpad => scroll_fling::CoastBrake::Trackpad,
+                                StretchCurve::Touch | StretchCurve::HostTrackpad => scroll_fling::CoastBrake::Touch,
+                            };
                             let (v, moving, source, moved) = scroll_fling::step_elastic_coast_with_stop(
                                 offset,
                                 v0,
@@ -722,8 +785,8 @@ impl RuntimeCore {
                                 dt,
                                 allow_rubber,
                                 self.reduced_motion || self.settled,
-                                scroll_fling::CoastBrake::Touch,
-                                coast_stop_vel(touch_origin),
+                                brake,
+                                curve.stop_vel(touch_origin),
                             );
                             let was_moving = v0.abs() > 1.0 || before != edge || moving;
                             let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: was_moving, source });
@@ -741,15 +804,10 @@ impl RuntimeCore {
                                 let prev_disp = *offset - edge;
                                 (*offset, v) = rebound_with(*offset, v, edge, dt, curve.rebound_omega());
                                 let disp = *offset - edge;
-                                let settled = match curve {
-                                    StretchCurve::Touch => disp.abs() < 0.1 && v.abs() < 1.0,
-                                    StretchCurve::HostTrackpad => {
-                                        (prev_disp != 0.0 && prev_disp * disp <= 0.0)
-                                            || (disp.abs() < 0.1
-                                                && disp * f64::from(v) <= 0.0
-                                                && !(host_impact && dt == 0.0))
-                                    }
-                                };
+                                let settled = (prev_disp != 0.0 && prev_disp * disp <= 0.0)
+                                    || (disp.abs() < 0.1
+                                        && disp * f64::from(v) <= 0.0
+                                        && !(host_impact && dt == 0.0));
                                 if settled { *offset = edge; v = 0.0; }
                             } else {
                                 *offset = edge;

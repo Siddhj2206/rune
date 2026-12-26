@@ -105,15 +105,22 @@ use crate::runtime::scroll_touch::DEFAULT_END_COAST_VEL;
     }
 }
 
+/// Exact natural coast distance (points) of exponential decay `decay` (1/s), stopping at
+/// `stop_vel` points/sec, for an initial offset velocity `v` (points/sec).
+#[inline]
+#[doc(hidden)] pub fn fling_distance_with_decay(v: f32, stop_vel: f32, decay: f32) -> f64 {
+    if !v.is_finite() || !stop_vel.is_finite() || !decay.is_finite() || stop_vel < 0.0 || decay <= 0.0 || v.abs() <= stop_vel {
+        0.0
+    } else {
+        f64::from(v - v.signum() * stop_vel) / f64::from(decay)
+    }
+}
+
 /// Exact natural coast distance (points) of Rune's exponential decay (`SCROLL_DECAY`, stopping at
 /// `stop_vel` points/sec) for an initial offset velocity `v` (points/sec).
 #[inline]
 #[doc(hidden)] pub fn fling_distance_to(v: f32, stop_vel: f32) -> f64 {
-    if !v.is_finite() || !stop_vel.is_finite() || stop_vel < 0.0 || v.abs() <= stop_vel {
-        0.0
-    } else {
-        f64::from(v - v.signum() * stop_vel) / f64::from(SCROLL_DECAY)
-    }
+    fling_distance_with_decay(v, stop_vel, SCROLL_DECAY)
 }
 
 /// Exact natural coast distance (points) under constant linear deceleration `decel` (`pt/s²`)

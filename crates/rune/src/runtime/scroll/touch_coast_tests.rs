@@ -462,10 +462,11 @@ fn phased_trackpad_coasting_between_40_and_250_pt_per_sec_stays_intact() {
     let frames = settle_frames(&mut rt, 300);
     assert!(frames > 10, "trackpad 120 pt/s coast should animate across frames (got {frames})");
     let coasted = rt.scroll.scrolls[&list].offset - lift_offset;
-    let expected = f64::from(lift_v - DEFAULT_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    let expected = f64::from(lift_v - crate::runtime::scroll_touch::TRACKPAD_END_COAST_VEL)
+        / f64::from(crate::runtime::scroll_touch::TRACKPAD_SCROLL_DECAY);
     assert!(
         (coasted - expected).abs() < 0.5,
-        "trackpad coast distance {coasted:.2} should preserve full 1.0 pt/s coast ({expected:.2} pt, ~59.4 pt)"
+        "trackpad coast distance {coasted:.2} should match desktop trackpad decay ({expected:.2} pt)"
     );
 }
 

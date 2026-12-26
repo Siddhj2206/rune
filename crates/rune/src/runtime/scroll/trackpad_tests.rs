@@ -144,6 +144,22 @@ fn inv_rubber_band_round_trips_top_bottom_and_clamps_extremes() {
     // Extreme out-of-range offsets remain finite.
     assert!(inv_rubber_band(-1000.0, 500.0).is_finite());
     assert!(inv_rubber_band(2000.0, 500.0).is_finite());
+
+    // Desktop trackpad stretch curve round-trips exactly and stays bounded under 72 pt.
+    let tp = scroll_touch::StretchCurve::Trackpad;
+    for (to, max) in [(-144.0, 500.0), (-20.0, 500.0), (0.0, 500.0), (250.0, 500.0), (644.0, 500.0)] {
+        let pulled = tp.stretch(to, max);
+        let back = tp.inv_stretch(pulled, max);
+        assert!((back - to).abs() < 1e-6, "trackpad round trip mismatch for to={to}: pulled={pulled}, back={back}");
+    }
+    assert!(tp.stretch(-10_000.0, 500.0) > -scroll_touch::TRACKPAD_RUBBER_DIM);
+    assert!(tp.stretch(10_500.0, 500.0) < 500.0 + scroll_touch::TRACKPAD_RUBBER_DIM);
+    let snap_dist = crate::runtime::scroll::snap::fling_distance_with_decay(
+        2500.0,
+        scroll_touch::TRACKPAD_END_COAST_VEL,
+        scroll_touch::TRACKPAD_SCROLL_DECAY,
+    );
+    assert!((snap_dist - (2500.0 - 12.0) / 5.0).abs() < 1e-6);
 }
 
 #[test]
@@ -227,7 +243,7 @@ fn trackpad_swipe_coasts_on_lift_and_settles_idle() {
 
     let frames = settle(&mut rt, 400);
     let final_y = scroll_offset(&rt, "list").0;
-    assert!(frames > 10 && final_y > 1000.0 && final_y < 1800.0, "expected natural coast ~1400 pt, got {final_y} in {frames} frames");
+    assert!(frames > 10 && final_y > 550.0 && final_y < 750.0, "expected desktop trackpad coast ~650 pt, got {final_y} in {frames} frames");
     assert!(sources.borrow().contains(&ScrollSource::Momentum));
     assert!(!rt.frame(DT), "must stay idle after settling");
 }
@@ -252,14 +268,14 @@ fn trackpad_pull_past_top_and_bottom_rubber_bands_holds_and_rebounds() {
     let max = scroll_max(&rt, "list").0;
     assert_eq!(max, 600.0);
 
-    // Pull 144 pt down at the top: rubber-bands to ~-62.7 pt and holds while fingers rest.
+    // Pull 144 pt down at the top: desktop trackpad rubber-bands to ~-29.6 pt and holds while fingers rest.
     rt.wheel_event(WheelEvent::new(0.0, 48.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
     rt.frame(DT);
     rt.wheel_event(WheelEvent::new(0.0, 48.0).at(150.0, 150.0).phase(GesturePhase::Moved).precise(true));
     rt.frame(DT);
     rt.wheel_event(WheelEvent::new(0.0, 48.0).at(150.0, 150.0).phase(GesturePhase::Moved).precise(true));
     let pulled = scroll_offset(&rt, "list").0;
-    assert!(pulled < -55.0 && pulled > -70.0, "expected rubber-band near -62.7 pt, got {pulled}");
+    assert!(pulled < -25.0 && pulled > -35.0, "expected desktop rubber-band near -29.6 pt, got {pulled}");
 
     // Rest fingers 150 ms: offset stays held at pulled position without drifting back.
     for _ in 0..9 { assert!(!rt.frame(DT)); }
@@ -283,7 +299,7 @@ fn trackpad_pull_past_top_and_bottom_rubber_bands_holds_and_rebounds() {
     rt.frame(DT);
     rt.wheel_event(WheelEvent::new(0.0, -72.0).at(150.0, 150.0).phase(GesturePhase::Moved).precise(true));
     let past_bottom = scroll_offset(&rt, "list").0;
-    assert!(past_bottom > 655.0 && past_bottom < 670.0, "expected bottom overscroll ~662.7 pt, got {past_bottom}");
+    assert!(past_bottom > 625.0 && past_bottom < 635.0, "expected bottom overscroll ~629.6 pt, got {past_bottom}");
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
     settle(&mut rt, 120);
     assert_eq!(scroll_offset(&rt, "list").0, 600.0);
@@ -343,7 +359,7 @@ fn horizontal_trackpad_swipe_coasts_and_rubber_bands_at_ends() {
     rt.wheel_event(WheelEvent::new(50.0, 0.0).at(150.0, 100.0).phase(GesturePhase::Began).precise(true));
     rt.frame(DT);
     rt.wheel_event(WheelEvent::new(50.0, 0.0).at(150.0, 100.0).phase(GesturePhase::Moved).precise(true));
-    assert!(scroll_offset(&rt, "strip").1 < -30.0, "must rubber-band past left edge");
+    assert!(scroll_offset(&rt, "strip").1 < -20.0, "must rubber-band past left edge");
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 100.0).phase(GesturePhase::Ended).precise(true));
     settle(&mut rt, 120);
     assert_eq!(scroll_offset(&rt, "strip").1, 0.0);
@@ -616,7 +632,7 @@ fn focus_loss_rebounds_overscroll_and_rapid_double_swipe_starts_fresh_gesture() 
     let mut rt = trackpad_rt();
     // Focus loss while pulled past top must rebound instead of stranding offset < 0.
     rt.wheel_event(WheelEvent::new(0.0, 120.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
-    assert!(scroll_offset(&rt, "list").0 < -30.0);
+    assert!(scroll_offset(&rt, "list").0 < -20.0);
     rt.window_focus(false);
     settle(&mut rt, 120);
     assert_eq!(scroll_offset(&rt, "list").0, 0.0);
@@ -655,16 +671,76 @@ fn wayland_layer_shell_finger_scroll_coasts_and_bounces_end_to_end() {
         }
     };
 
-    // Three Wayland finger frames scrolling down (positive Wayland axis = down -> 4.0 * 12 = 48 pt/frame).
+    // Three Wayland finger frames scrolling down (positive Wayland axis = logical px, 1.0x gain).
     for _ in 0..3 {
-        send_frame(&mut rt, &mut ls, Some(4.0), false);
+        send_frame(&mut rt, &mut ls, Some(48.0), false);
         rt.frame(DT);
     }
     assert!((scroll_offset(&rt, "list").0 - 144.0).abs() < 1e-2);
     send_frame(&mut rt, &mut ls, None, true);
     assert!(rt.frame(DT), "layer-shell finger lift must coast");
     settle(&mut rt, 400);
-    assert!(scroll_offset(&rt, "list").0 > 1000.0, "layer-shell finger swipe must coast naturally, got {}", scroll_offset(&rt, "list").0);
+    assert!(scroll_offset(&rt, "list").0 > 550.0 && scroll_offset(&rt, "list").0 < 900.0, "layer-shell finger swipe must coast naturally, got {}", scroll_offset(&rt, "list").0);
+}
+
+#[test]
+fn trackpad_overscroll_wall_impact_is_attenuated_and_bounded() {
+    // 1. In-bounds coast-into-edge: lift while still in bounds (offset > 0), then coast into top wall.
+    let mut rt = trackpad_rt();
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 400.0));
+    rt.frame(DT);
+    for i in 0..4 {
+        let phase = if i == 0 { GesturePhase::Began } else { GesturePhase::Moved };
+        rt.wheel_event(WheelEvent::new(0.0, 60.0).at(150.0, 150.0).phase(phase).precise(true));
+        rt.frame(DT);
+    }
+    assert!(scroll_offset(&rt, "list").0 > 0.0, "must still be in bounds before coasting into wall");
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    let mut coast_min_y = scroll_offset(&rt, "list").0;
+    for _ in 0..120 {
+        let active = rt.frame(DT);
+        coast_min_y = coast_min_y.min(scroll_offset(&rt, "list").0);
+        if !active {
+            break;
+        }
+    }
+    assert!(coast_min_y < -5.0 && coast_min_y > -72.0, "in-bounds coast wall bounce must be tactile and < 72 pt, got {coast_min_y}");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+
+    // 2. Outward release while already overscrolled: attenuated and bounded < 72 pt.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 100.0));
+    rt.frame(DT);
+    for i in 0..4 {
+        let phase = if i == 0 { GesturePhase::Began } else { GesturePhase::Moved };
+        rt.wheel_event(WheelEvent::new(0.0, 80.0).at(150.0, 150.0).phase(phase).precise(true));
+        rt.frame(DT);
+    }
+    assert!(scroll_offset(&rt, "list").0 < 0.0, "must be overscrolled before release");
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    let mut min_y = scroll_offset(&rt, "list").0;
+    for _ in 0..120 {
+        let active = rt.frame(DT);
+        min_y = min_y.min(scroll_offset(&rt, "list").0);
+        if !active {
+            break;
+        }
+    }
+    assert!(min_y < -5.0 && min_y > -72.0, "already-overscrolled release bounce must be tactile and < 72 pt, got {min_y}");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+
+    // 3. Exact frame-boundary wall hit (`post_dt == 0`) must not double-attenuate on the next frame.
+    let mut off_exact = 0.0_f64;
+    let (v_after_hit, _, _, _) = scroll_fling::step_elastic_coast_with_stop(
+        &mut off_exact,
+        -2000.0,
+        1000.0,
+        1.0 / 60.0,
+        true,
+        false,
+        scroll_fling::CoastBrake::Trackpad,
+        scroll_touch::TRACKPAD_END_COAST_VEL,
+    );
+    assert!(off_exact < -5.0 && v_after_hit.abs() > 100.0, "wall hit from edge must attenuate once, not zero/double-attenuate");
 }
 
 #[test]

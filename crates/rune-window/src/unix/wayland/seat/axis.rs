@@ -72,8 +72,9 @@ pub(crate) fn translate_axis_frame(
     framed: bool,
     stored_phase: &mut TouchPhase,
 ) -> Option<(MouseScrollDelta, TouchPhase, MouseScrollSource)> {
-    // Chromium 152 (`wayland_pointer.cc`): finger and continuous sources apply a 12.0 gain.
-    const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
+    // Wayland `wl_pointer::axis` values for finger/continuous sources are already in
+    // surface-local logical coordinates (points), so apply 1.0x gain.
+    const FINGER_POINTS_PER_AXIS_UNIT: f64 = 1.0;
 
     let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
     let (h, v) = (frame.horizontal, frame.vertical);
